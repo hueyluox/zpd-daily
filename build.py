@@ -1,0 +1,112 @@
+#!/usr/bin/env python3
+"""从 episodes/*.json 构建带 SHA256 指纹的静态日课网站。"""
+import hashlib
+import json
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+EP_DIR = ROOT / "episodes"
+OUT_JS = ROOT / "assets" / "episodes.js"
+INDEX_HTML = ROOT / "index.html"
+
+
+def sha8(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()[:8]
+
+
+def main() -> None:
+    files = sorted(EP_DIR.glob("*.json"))
+    if not files:
+        raise SystemExit("未找到 episodes/*.json")
+
+    episodes = []
+    for f in files:
+        data = json.loads(f.read_text(encoding="utf-8"))
+        for key in ("id", "date", "title", "blocks", "quiz"):
+            if key not in data:
+                raise SystemExit(f"{f.name} 缺少必填字段: {key}")
+        for q_idx, q_item in enumerate(data["quiz"]):
+            opts = q_item.get("options") or []
+            ans = q_item.get("answer")
+            if not (1 <= len(opts) <= 4):
+                raise SystemExit(f"{f.name} quiz[{q_idx}] options 数量须在 1–4 之间")
+            if not isinstance(ans, int) or not (0 <= ans < len(opts)):
+                raise SystemExit(f"{f.name} quiz[{q_idx}] answer 越界: {ans}")
+        episodes.append(data)
+
+    # 最新期排在最前
+    episodes.sort(key=lambda x: (str(x.get("date", "")), str(x.get("id", ""))), reverse=True)
+
+    OUT_JS.parent.mkdir(parents=True, exist_ok=True)
+    payload = "window.ZPD_EPISODES = " + json.dumps(episodes, ensure_ascii=False, indent=2) + ";\n"
+    OUT_JS.write_text(payload, encoding="utf-8")
+
+    css_v = sha8(ROOT / "site.css")
+    ep_v = sha8(OUT_JS)
+    app_v = sha8(ROOT / "app.js")
+    svg_v = sha8(ROOT / "icon.svg")
+    ico_v = sha8(ROOT / "icon-180.png") if (ROOT / "icon-180.png").exists() else svg_v
+    man_v = sha8(ROOT / "manifest.webmanifest")
+    latest = episodes[0]
+
+    html = f"""<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light" data-size="normal">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#efeae2">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="apple-mobile-web-app-title" content="认知日课">
+<meta name="description" content="每天一篇，拓展认知边界的短篇日课。">
+<title>认知日课 · 第 {latest['id']} 期</title>
+<link rel="icon" type="image/svg+xml" href="./icon.svg?v={svg_v}">
+<link rel="apple-touch-icon" sizes="180x180" href="./icon-180.png?v={ico_v}">
+<link rel="manifest" href="./manifest.webmanifest?v={man_v}">
+<link rel="stylesheet" href="./site.css?v={css_v}">
+</head>
+<body>
+  <div class="progress-track" aria-hidden="true"><div class="progress-bar" id="progress-bar"></div></div>
+
+  <div class="shell">
+    <header class="topbar">
+      <button type="button" class="brand-btn" id="brand-btn" aria-label="回到最新一期">
+        <span class="brand-name">认知日课</span>
+        <span class="brand-meta" id="brand-meta">第 {latest['id']} 期</span>
+      </button>
+      <div class="nav-actions">
+        <button type="button" class="pill-btn" id="catalog-btn">目录</button>
+        <button type="button" class="pill-btn" id="size-btn">大字</button>
+        <button type="button" class="pill-btn" id="theme-btn">夜读</button>
+      </div>
+    </header>
+
+    <main id="app-main">
+      <noscript><p>请启用 JavaScript 以浏览认知日课。</p></noscript>
+    </main>
+  </div>
+
+  <div class="drawer-backdrop" id="drawer-backdrop" role="dialog" aria-modal="true" aria-hidden="true" aria-label="往期目录">
+    <div class="drawer">
+      <div class="drawer-head">
+        <div>
+          <h2 class="drawer-title">往期目录</h2>
+          <div class="drawer-summary" id="drawer-summary"></div>
+        </div>
+        <button type="button" class="pill-btn" id="drawer-close">关闭</button>
+      </div>
+      <ul class="episode-list" id="episode-list"></ul>
+    </div>
+  </div>
+
+  <script src="./assets/episodes.js?v={ep_v}"></script>
+  <script src="./app.js?v={app_v}"></script>
+</body>
+</html>
+"""
+    INDEX_HTML.write_text(html, encoding="utf-8")
+    print(f"构建完成：{len(episodes)} 期（最新 #{latest['id']}） | css={css_v} ep={ep_v} app={app_v}")
+
+
+if __name__ == "__main__":
+    main()

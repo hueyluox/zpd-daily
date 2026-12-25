@@ -1,0 +1,5 @@
+.DS_Store
+__pycache__/
+*.pyc
+qa-shots/
+下次打开先读.md
