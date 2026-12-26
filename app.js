@@ -3,6 +3,8 @@
 
   const STORE_KEY = "zpd_daily_v1";
   const LETTERS = ["A", "B", "C", "D"];
+  const RATES = [1, 1.25, 1.5, 1.75, 2];
+  const PBKDF2_ITERS = 210000;
   const episodes = Array.isArray(window.ZPD_EPISODES) ? window.ZPD_EPISODES.slice() : [];
 
   function isPlainObject(v) {
@@ -14,14 +16,18 @@
       const raw = localStorage.getItem(STORE_KEY);
       const parsed = raw ? JSON.parse(raw) : {};
       const safe = isPlainObject(parsed) ? parsed : {};
+      const rateNum = Number(safe.rate);
       return {
         theme: safe.theme === "dark" ? "dark" : "light",
         size: safe.size === "lg" ? "lg" : "normal",
         answers: isPlainObject(safe.answers) ? safe.answers : {},
-        read: isPlainObject(safe.read) ? safe.read : {}
+        read: isPlainObject(safe.read) ? safe.read : {},
+        audioKey: typeof safe.audioKey === "string" ? safe.audioKey : "",
+        rate: RATES.includes(rateNum) ? rateNum : 1,
+        audioPos: isPlainObject(safe.audioPos) ? safe.audioPos : {}
       };
     } catch (_) {
-      return { theme: "light", size: "normal", answers: {}, read: {} };
+      return { theme: "light", size: "normal", answers: {}, read: {}, audioKey: "", rate: 1, audioPos: {} };
     }
   }
 
@@ -277,6 +283,612 @@
     container.appendChild(section);
   }
 
+  function consumeUnlockHash() {
+    const rawHash = (window.location.hash || "").replace(/^#/, "");
+    if (!rawHash || rawHash.indexOf("unlock=") === -1) return false;
+    const parts = rawHash.split("&").filter(Boolean);
+    let foundKey = "";
+    const kept = [];
+    for (const part of parts) {
+      if (part.startsWith("unlock=")) {
+        try {
+          foundKey = decodeURIComponent(part.slice(7)).trim();
+        } catch (_) {
+          foundKey = part.slice(7).trim();
+        }
+      } else {
+        kept.push(part);
+      }
+    }
+    const nextUrl = kept.length
+      ? window.location.pathname + window.location.search + "#" + kept.join("&")
+      : window.location.pathname + window.location.search;
+    try {
+      history.replaceState(null, "", nextUrl);
+    } catch (_) {
+      // 忽略受限环境
+    }
+    if (foundKey) {
+      store.audioKey = foundKey;
+      saveStore(store);
+      audioErrorMsg = "";
+      audioUnlockOpen = false;
+      return true;
+    }
+    return false;
+  }
+
+  // 单例音频播放器状态（避免切期内存泄漏）
+  const audioEl = new Audio();
+  audioEl.preload = "none";
+  audioEl.playsInline = true;
+  let currentAudioEp = null;
+  let currentBlobUrl = null;
+  let decryptAbortCtrl = null;
+  let audioLoadGen = 0;
+  let audioBusy = false;
+  let audioErrorMsg = "";
+  let audioStatusMsg = "";
+  let audioUnlockOpen = false;
+  let audioPendingSeekEpId = null;
+  let lastPosSavedAt = 0;
+  let audioUI = null;
+
+  function formatTime(sec) {
+    if (!Number.isFinite(sec) || sec < 0) return "00:00";
+    const s = Math.floor(sec);
+    const m = Math.floor(s / 60);
+    const r = s % 60;
+    return `${String(m).padStart(2, "0")}:${String(r).padStart(2, "0")}`;
+  }
+
+  function applyPlaybackRate() {
+    const r = RATES.includes(store.rate) ? store.rate : 1;
+    audioEl.defaultPlaybackRate = r;
+    audioEl.playbackRate = r;
+    if ("preservesPitch" in audioEl) audioEl.preservesPitch = true;
+    if ("webkitPreservesPitch" in audioEl) audioEl.webkitPreservesPitch = true;
+    if (audioUI && audioUI.rateBtns) {
+      audioUI.rateBtns.forEach(btn => {
+        const active = Number(btn.getAttribute("data-rate")) === r;
+        btn.classList.toggle("is-active", active);
+        btn.setAttribute("aria-pressed", active ? "true" : "false");
+      });
+    }
+  }
+
+  function saveCurrentAudioPos(force) {
+    if (!currentAudioEp || !currentBlobUrl) return;
+    const now = Date.now();
+    if (!force && now - lastPosSavedAt < 3000) return;
+    const dur = Number.isFinite(audioEl.duration) ? audioEl.duration : 0;
+    const cur = Number.isFinite(audioEl.currentTime) ? audioEl.currentTime : 0;
+    if (dur > 0 && cur >= dur - 2) {
+      delete store.audioPos[currentAudioEp.id];
+    } else if (cur > 2) {
+      store.audioPos[currentAudioEp.id] = Math.floor(cur);
+    } else {
+      delete store.audioPos[currentAudioEp.id];
+    }
+    lastPosSavedAt = now;
+    saveStore(store);
+  }
+
+  function clearMediaSession() {
+    if (!("mediaSession" in navigator)) return;
+    try {
+      navigator.mediaSession.metadata = null;
+      navigator.mediaSession.playbackState = "none";
+      ["play", "pause", "seekbackward", "seekforward", "seekto"].forEach(a => {
+        navigator.mediaSession.setActionHandler(a, null);
+      });
+    } catch (_) {
+      // 忽略受限浏览器
+    }
+  }
+
+  function releaseAudio() {
+    if (decryptAbortCtrl) {
+      decryptAbortCtrl.abort();
+      decryptAbortCtrl = null;
+    }
+    audioLoadGen++;
+    saveCurrentAudioPos(true);
+    audioEl.pause();
+    audioEl.removeAttribute("src");
+    audioEl.load();
+    if (currentBlobUrl) {
+      URL.revokeObjectURL(currentBlobUrl);
+      currentBlobUrl = null;
+    }
+    currentAudioEp = null;
+    audioPendingSeekEpId = null;
+    audioBusy = false;
+    audioStatusMsg = "";
+    clearMediaSession();
+  }
+
+  function updateMediaSession(ep) {
+    if (!("mediaSession" in navigator) || !ep) return;
+    try {
+      navigator.mediaSession.metadata = new MediaMetadata({
+        title: ep.title,
+        artist: "认知日课",
+        album: `第 ${ep.id} 期`
+      });
+      navigator.mediaSession.setActionHandler("play", () => {
+        audioEl.play().catch(() => {});
+      });
+      navigator.mediaSession.setActionHandler("pause", () => {
+        audioEl.pause();
+      });
+      navigator.mediaSession.setActionHandler("seekbackward", () => {
+        audioEl.currentTime = Math.max(0, (audioEl.currentTime || 0) - 15);
+      });
+      navigator.mediaSession.setActionHandler("seekforward", () => {
+        const dur = Number.isFinite(audioEl.duration) ? audioEl.duration : 0;
+        if (dur > 0) audioEl.currentTime = Math.min(dur, (audioEl.currentTime || 0) + 15);
+      });
+      navigator.mediaSession.setActionHandler("seekto", details => {
+        const dur = Number.isFinite(audioEl.duration) ? audioEl.duration : 0;
+        if (details && Number.isFinite(details.seekTime)) {
+          const t = Math.max(0, details.seekTime);
+          audioEl.currentTime = dur > 0 ? Math.min(dur, t) : t;
+        }
+      });
+    } catch (_) {
+      // 忽略旧版浏览器不支持的 mediaSession 动作
+    }
+  }
+
+  async function decryptAudioBlob(url, passcode, signal) {
+    if (!window.crypto || !window.crypto.subtle) {
+      throw new Error("NO_WEB_CRYPTO");
+    }
+    const resp = await fetch(url, { signal });
+    if (!resp.ok) {
+      throw new Error("HTTP_" + resp.status);
+    }
+    const buf = await resp.arrayBuffer();
+    if (buf.byteLength < 48) {
+      throw new Error("BAD_PAYLOAD");
+    }
+    const view = new Uint8Array(buf);
+    const magic = String.fromCharCode(view[0], view[1], view[2], view[3]);
+    if (magic !== "ZPD1") {
+      throw new Error("BAD_MAGIC");
+    }
+    const salt = new Uint8Array(buf, 4, 16);
+    const iv = new Uint8Array(buf, 20, 12);
+    const data = new Uint8Array(buf, 32);
+    const enc = new TextEncoder();
+    const baseKey = await window.crypto.subtle.importKey(
+      "raw",
+      enc.encode(passcode),
+      "PBKDF2",
+      false,
+      ["deriveKey"]
+    );
+    const aesKey = await window.crypto.subtle.deriveKey(
+      { name: "PBKDF2", salt, iterations: PBKDF2_ITERS, hash: "SHA-256" },
+      baseKey,
+      { name: "AES-GCM", length: 256 },
+      false,
+      ["decrypt"]
+    );
+    let plain;
+    try {
+      plain = await window.crypto.subtle.decrypt({ name: "AES-GCM", iv }, aesKey, data);
+    } catch (_) {
+      throw new Error("DECRYPT_FAILED");
+    }
+    return new Blob([plain], { type: "audio/mpeg" });
+  }
+
+  function syncAudioUI(ep) {
+    if (!audioUI || !ep || audioUI.epId !== ep.id) return;
+    const isLoaded = currentAudioEp && currentAudioEp.id === ep.id && Boolean(currentBlobUrl);
+    const playing = isLoaded && !audioEl.paused;
+    if (audioUI.playBtn) {
+      audioUI.playBtn.disabled = audioBusy;
+      audioUI.playBtn.textContent = audioBusy ? "…" : (playing ? "❚❚" : "▶");
+      audioUI.playBtn.setAttribute("aria-label", playing ? "暂停播放" : "开始播放");
+    }
+    const dur = isLoaded && Number.isFinite(audioEl.duration) && audioEl.duration > 0
+      ? audioEl.duration
+      : Number(ep.audio && ep.audio.duration ? ep.audio.duration : 0);
+    const cur = isLoaded
+      ? (Number.isFinite(audioEl.currentTime) && audioEl.currentTime > 0
+        ? audioEl.currentTime
+        : Number(store.audioPos[ep.id] || 0))
+      : Number(store.audioPos[ep.id] || 0);
+    if (audioUI.timeEl) {
+      audioUI.timeEl.textContent = `${formatTime(cur)} / ${formatTime(dur)}`;
+    }
+    if (audioUI.rangeEl && !audioUI.dragging) {
+      audioUI.rangeEl.max = String(Math.max(1, Math.floor(dur)));
+      audioUI.rangeEl.value = String(Math.min(Math.floor(dur || 1), Math.floor(cur)));
+    }
+    if (audioUI.statusEl) {
+      if (audioBusy) audioUI.statusEl.textContent = audioStatusMsg || "正在解密加载音频…";
+      else if (playing) audioUI.statusEl.textContent = `正在播放 · ${store.rate}x`;
+      else if (isLoaded) audioUI.statusEl.textContent = "已就绪，点击继续收听";
+      else if (store.audioPos[ep.id] > 3) audioUI.statusEl.textContent = `上次听到 ${formatTime(store.audioPos[ep.id])}`;
+      else audioUI.statusEl.textContent = "有声日课";
+    }
+    if (audioUI.errEl) {
+      if (audioErrorMsg && !playing && !audioBusy) {
+        audioUI.errEl.textContent = audioErrorMsg;
+        audioUI.errEl.hidden = false;
+      } else {
+        audioUI.errEl.textContent = "";
+        audioUI.errEl.hidden = true;
+      }
+    }
+    applyPlaybackRate();
+  }
+
+  async function ensureAndPlayEpisodeAudio(ep, autoPlay) {
+    if (!ep || !ep.audio || !ep.audio.url || !store.audioKey) return;
+    if (audioBusy && currentAudioEp && currentAudioEp.id === ep.id) return;
+    if (currentAudioEp && currentAudioEp.id === ep.id && currentBlobUrl) {
+      if (autoPlay) {
+        if (audioEl.paused) {
+          audioErrorMsg = "";
+          applyPlaybackRate();
+          const playGen = audioLoadGen;
+          try {
+            await audioEl.play();
+          } catch (err) {
+            if (playGen !== audioLoadGen || (err && err.name === "AbortError")) return;
+            audioErrorMsg = "浏览器拦截了播放，请再点一次";
+          }
+        } else {
+          audioEl.pause();
+        }
+      }
+      syncAudioUI(ep);
+      return;
+    }
+
+    releaseAudio();
+    const myGen = audioLoadGen;
+    currentAudioEp = ep;
+    audioPendingSeekEpId = ep.id;
+    audioBusy = true;
+    audioErrorMsg = "";
+    audioStatusMsg = "正在拉取并解密音频…";
+    syncAudioUI(ep);
+
+    const ctrl = new AbortController();
+    decryptAbortCtrl = ctrl;
+    try {
+      const blob = await decryptAudioBlob(ep.audio.url, store.audioKey, ctrl.signal);
+      if (myGen !== audioLoadGen) return;
+      const blobUrl = URL.createObjectURL(blob);
+      currentBlobUrl = blobUrl;
+      audioEl.src = blobUrl;
+      applyPlaybackRate();
+      updateMediaSession(ep);
+      audioBusy = false;
+      audioStatusMsg = "";
+      syncAudioUI(ep);
+      if (autoPlay) {
+        try {
+          applyPlaybackRate();
+          await audioEl.play();
+        } catch (err) {
+          if (myGen !== audioLoadGen || (err && err.name === "AbortError")) return;
+          if (err && err.name === "NotAllowedError") {
+            audioErrorMsg = "解密好了，再点一下播放键开始听";
+          } else {
+            audioErrorMsg = "当前浏览器未能自动起播，请再点一下";
+          }
+        }
+      }
+      if (myGen === audioLoadGen) syncAudioUI(ep);
+    } catch (err) {
+      if (myGen !== audioLoadGen) return;
+      if (err && err.name === "AbortError") return;
+      audioBusy = false;
+      currentAudioEp = null;
+      audioPendingSeekEpId = null;
+      if (err && err.message === "NO_WEB_CRYPTO") {
+        audioErrorMsg = "请用 HTTPS 或现代浏览器打开以解密音频";
+      } else if (err && err.message === "DECRYPT_FAILED") {
+        // 仅在真正 AES-GCM 解密失败时才清除口令并弹回解锁框
+        store.audioKey = "";
+        saveStore(store);
+        audioUnlockOpen = true;
+        audioErrorMsg = "口令不对，请核对后再试";
+        renderAudioBox(ep, audioUI && audioUI.mount);
+        return;
+      } else if (err && (err.message === "BAD_PAYLOAD" || err.message === "BAD_MAGIC")) {
+        audioErrorMsg = "音频文件校验异常，请刷新重试";
+      } else {
+        audioErrorMsg = "网络波动导致加载失败，请再点一次重试";
+      }
+      syncAudioUI(ep);
+    } finally {
+      if (decryptAbortCtrl === ctrl) decryptAbortCtrl = null;
+    }
+  }
+
+  function applyPendingSeek() {
+    if (!currentAudioEp || audioPendingSeekEpId !== currentAudioEp.id) return;
+    if (!Number.isFinite(audioEl.duration) || audioEl.duration <= 0) return;
+    const saved = Number(store.audioPos[currentAudioEp.id] || 0);
+    if (saved > 2 && saved < audioEl.duration - 2) {
+      try {
+        audioEl.currentTime = saved;
+      } catch (_) {
+        return;
+      }
+    }
+    audioPendingSeekEpId = null;
+  }
+
+  audioEl.addEventListener("loadedmetadata", () => {
+    if (!currentAudioEp) return;
+    applyPlaybackRate();
+    applyPendingSeek();
+    syncAudioUI(currentAudioEp);
+  });
+  audioEl.addEventListener("canplay", () => {
+    if (!currentAudioEp) return;
+    applyPendingSeek();
+    syncAudioUI(currentAudioEp);
+  });
+  audioEl.addEventListener("play", () => {
+    audioErrorMsg = "";
+    applyPlaybackRate();
+    if ("mediaSession" in navigator) {
+      try { navigator.mediaSession.playbackState = "playing"; } catch (_) {}
+    }
+    if (currentAudioEp) syncAudioUI(currentAudioEp);
+  });
+  audioEl.addEventListener("pause", () => {
+    saveCurrentAudioPos(true);
+    if ("mediaSession" in navigator) {
+      try { navigator.mediaSession.playbackState = "paused"; } catch (_) {}
+    }
+    if (currentAudioEp) syncAudioUI(currentAudioEp);
+  });
+  audioEl.addEventListener("timeupdate", () => {
+    saveCurrentAudioPos(false);
+    if (currentAudioEp) syncAudioUI(currentAudioEp);
+  });
+  audioEl.addEventListener("ended", () => {
+    if (currentAudioEp) {
+      delete store.audioPos[currentAudioEp.id];
+      saveStore(store);
+      syncAudioUI(currentAudioEp);
+    }
+  });
+  audioEl.addEventListener("error", () => {
+    if (!currentAudioEp) return;
+    const failedEp = currentAudioEp;
+    audioEl.removeAttribute("src");
+    if (currentBlobUrl) {
+      URL.revokeObjectURL(currentBlobUrl);
+      currentBlobUrl = null;
+    }
+    currentAudioEp = null;
+    audioBusy = false;
+    audioErrorMsg = "音频解码异常，请再点一次播放重试";
+    syncAudioUI(failedEp);
+  });
+  window.addEventListener("pagehide", () => saveCurrentAudioPos(true));
+  window.addEventListener("beforeunload", () => saveCurrentAudioPos(true));
+
+  function renderAudioBox(ep, mountEl) {
+    if (!mountEl) return;
+    mountEl.innerHTML = "";
+    if (!ep.audio || !ep.audio.url) {
+      mountEl.hidden = true;
+      audioUI = null;
+      return;
+    }
+    mountEl.hidden = false;
+
+    const mins = Math.max(1, Math.round(Number(ep.audio.duration || 0) / 60));
+
+    if (!store.audioKey) {
+      audioUI = { epId: ep.id, mount: mountEl };
+      const row = document.createElement("div");
+      row.className = "audio-lock-row";
+      const label = document.createElement("span");
+      label.className = "audio-label";
+      label.textContent = mins > 1 ? `有声日课 · 约 ${mins} 分钟` : "有声日课";
+      const toggleBtn = document.createElement("button");
+      toggleBtn.type = "button";
+      toggleBtn.className = "pill-btn";
+      toggleBtn.textContent = audioUnlockOpen ? "收起" : "输入口令听课";
+      toggleBtn.addEventListener("click", () => {
+        audioUnlockOpen = !audioUnlockOpen;
+        if (!audioUnlockOpen) audioErrorMsg = "";
+        renderAudioBox(ep, mountEl);
+      });
+      row.append(label, toggleBtn);
+      mountEl.appendChild(row);
+
+      if (audioUnlockOpen) {
+        const form = document.createElement("form");
+        form.className = "audio-unlock-form";
+        const input = document.createElement("input");
+        input.type = "password";
+        input.className = "audio-input";
+        input.placeholder = "请输入听课口令";
+        input.autocomplete = "current-password";
+        const submit = document.createElement("button");
+        submit.type = "submit";
+        submit.className = "pill-btn is-active";
+        submit.textContent = "解锁";
+        form.append(input, submit);
+        form.addEventListener("submit", e => {
+          e.preventDefault();
+          const val = (input.value || "").trim();
+          if (!val) {
+            audioErrorMsg = "请先输入口令";
+            renderAudioBox(ep, mountEl);
+            return;
+          }
+          store.audioKey = val;
+          saveStore(store);
+          audioUnlockOpen = false;
+          audioErrorMsg = "";
+          renderAudioBox(ep, mountEl);
+          ensureAndPlayEpisodeAudio(ep, true);
+        });
+        mountEl.appendChild(form);
+      }
+
+      if (audioErrorMsg) {
+        const errEl = document.createElement("div");
+        errEl.className = "audio-err";
+        errEl.setAttribute("aria-live", "polite");
+        errEl.textContent = audioErrorMsg;
+        mountEl.appendChild(errEl);
+      }
+      return;
+    }
+
+    const mainRow = document.createElement("div");
+    mainRow.className = "audio-main-row";
+
+    const playBtn = document.createElement("button");
+    playBtn.type = "button";
+    playBtn.className = "audio-play-btn";
+    playBtn.addEventListener("click", () => {
+      ensureAndPlayEpisodeAudio(ep, true);
+    });
+
+    const progCol = document.createElement("div");
+    progCol.className = "audio-progress-col";
+    const statusRow = document.createElement("div");
+    statusRow.className = "audio-status-row";
+    const statusEl = document.createElement("span");
+    statusEl.className = "audio-status-text";
+    const timeEl = document.createElement("span");
+    timeEl.className = "audio-time";
+    statusRow.append(statusEl, timeEl);
+
+    const rangeEl = document.createElement("input");
+    rangeEl.type = "range";
+    rangeEl.className = "audio-range";
+    rangeEl.min = "0";
+    rangeEl.step = "1";
+    rangeEl.setAttribute("aria-label", "播放进度");
+    rangeEl.addEventListener("pointerdown", () => { if (audioUI) audioUI.dragging = true; });
+    rangeEl.addEventListener("input", () => {
+      const target = Number(rangeEl.value || 0);
+      if (audioUI && audioUI.timeEl) {
+        const dur = (currentAudioEp && currentAudioEp.id === ep.id && Number.isFinite(audioEl.duration))
+          ? audioEl.duration
+          : Number(ep.audio.duration || 0);
+        audioUI.timeEl.textContent = `${formatTime(target)} / ${formatTime(dur)}`;
+      }
+    });
+    const finishSeek = () => {
+      const target = Number(rangeEl.value || 0);
+      if (audioUI) audioUI.dragging = false;
+      if (currentAudioEp && currentAudioEp.id === ep.id && currentBlobUrl) {
+        if (Number.isFinite(audioEl.duration) && audioEl.duration > 0) {
+          audioEl.currentTime = Math.max(0, Math.min(audioEl.duration, target));
+          saveCurrentAudioPos(true);
+        } else {
+          store.audioPos[ep.id] = target;
+          saveStore(store);
+        }
+      } else {
+        if (target > 2) store.audioPos[ep.id] = target;
+        else delete store.audioPos[ep.id];
+        saveStore(store);
+      }
+      syncAudioUI(ep);
+    };
+    rangeEl.addEventListener("change", finishSeek);
+    rangeEl.addEventListener("pointerup", () => { if (audioUI) audioUI.dragging = false; });
+    rangeEl.addEventListener("pointercancel", () => { if (audioUI) audioUI.dragging = false; syncAudioUI(ep); });
+
+    progCol.append(statusRow, rangeEl);
+    mainRow.append(playBtn, progCol);
+    mountEl.appendChild(mainRow);
+
+    const errEl = document.createElement("div");
+    errEl.className = "audio-err";
+    errEl.setAttribute("aria-live", "polite");
+    errEl.hidden = true;
+    mountEl.appendChild(errEl);
+
+    const ctrlRow = document.createElement("div");
+    ctrlRow.className = "audio-controls-row";
+
+    const seekGroup = document.createElement("div");
+    seekGroup.className = "audio-seek-group";
+    const makeSeekBtn = (label, delta) => {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = "audio-mini-btn";
+      b.textContent = label;
+      b.addEventListener("click", () => {
+        const knownDur = (currentAudioEp && currentAudioEp.id === ep.id && Number.isFinite(audioEl.duration) && audioEl.duration > 0)
+          ? audioEl.duration
+          : Number(ep.audio.duration || 0);
+        if (currentAudioEp && currentAudioEp.id === ep.id && currentBlobUrl && Number.isFinite(audioEl.duration) && audioEl.duration > 0) {
+          const next = Math.max(0, Math.min(knownDur, (audioEl.currentTime || 0) + delta));
+          audioEl.currentTime = next;
+          saveCurrentAudioPos(true);
+        } else {
+          const base = Number(store.audioPos[ep.id] || 0);
+          const next = knownDur > 0 ? Math.max(0, Math.min(knownDur, base + delta)) : Math.max(0, base + delta);
+          if (next > 2) store.audioPos[ep.id] = Math.floor(next);
+          else delete store.audioPos[ep.id];
+          saveStore(store);
+        }
+        syncAudioUI(ep);
+      });
+      return b;
+    };
+    seekGroup.append(makeSeekBtn("-15s", -15), makeSeekBtn("+15s", 15));
+
+    const rateGroup = document.createElement("div");
+    rateGroup.className = "audio-rate-group";
+    rateGroup.setAttribute("role", "group");
+    rateGroup.setAttribute("aria-label", "播放倍速");
+    const rateBtns = RATES.map(r => {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = "audio-mini-btn";
+      b.setAttribute("data-rate", String(r));
+      b.textContent = r === 1 ? "1x" : (r === 2 ? "2x" : `${r}x`);
+      b.addEventListener("click", () => {
+        store.rate = r;
+        saveStore(store);
+        applyPlaybackRate();
+        if (currentAudioEp && currentAudioEp.id === ep.id) syncAudioUI(ep);
+      });
+      rateGroup.appendChild(b);
+      return b;
+    });
+
+    ctrlRow.append(seekGroup, rateGroup);
+    mountEl.appendChild(ctrlRow);
+
+    audioUI = {
+      epId: ep.id,
+      mount: mountEl,
+      playBtn,
+      statusEl,
+      errEl,
+      timeEl,
+      rangeEl,
+      rateBtns,
+      dragging: false
+    };
+    syncAudioUI(ep);
+  }
+
   function render() {
     const main = document.getElementById("app-main");
     const brandMeta = document.getElementById("brand-meta");
@@ -286,6 +898,14 @@
     if (!ep) {
       main.innerHTML = "<p>暂无已发布日课。</p>";
       return;
+    }
+
+    if (audioUI && audioUI.epId !== ep.id) {
+      audioErrorMsg = "";
+    }
+    if (currentAudioEp && currentAudioEp.id !== ep.id) {
+      releaseAudio();
+      audioErrorMsg = "";
     }
 
     store.read[ep.id] = true;
@@ -327,6 +947,16 @@
       sub.className = "article-subtitle";
       sub.textContent = ep.subtitle;
       card.appendChild(sub);
+    }
+
+    if (ep.audio && ep.audio.url) {
+      const audioMount = document.createElement("div");
+      audioMount.className = "audio-card";
+      audioMount.id = "audio-card";
+      card.appendChild(audioMount);
+      renderAudioBox(ep, audioMount);
+    } else {
+      audioUI = null;
     }
 
     const body = document.createElement("div");
@@ -498,6 +1128,7 @@
     applyPrefs();
   });
   window.addEventListener("hashchange", () => {
+    consumeUnlockHash();
     closeDrawer();
     render();
     window.scrollTo({ top: 0, behavior: "instant" });
@@ -507,6 +1138,7 @@
     if (e.key === "Escape") closeDrawer();
   });
 
+  consumeUnlockHash();
   applyPrefs();
   render();
 })();

@@ -19,6 +19,10 @@ def main() -> None:
     if not files:
         raise SystemExit("未找到 episodes/*.json")
 
+    media_dir = ROOT / "media"
+    dur_path = media_dir / "durations.json"
+    durations = json.loads(dur_path.read_text(encoding="utf-8")) if dur_path.exists() else {}
+
     import re
     date_re = re.compile(r"^\d{4}-\d{2}-\d{2}$")
     seen_ids = set()
@@ -29,6 +33,8 @@ def main() -> None:
             if key not in data:
                 raise SystemExit(f"{f.name} 缺少必填字段: {key}")
         ep_id = str(data["id"])
+        if not re.match(r"^[0-9]{3}$", ep_id):
+            raise SystemExit(f"{f.name} 期号格式非法（须 3 位数字）: {ep_id}")
         if ep_id in seen_ids:
             raise SystemExit(f"{f.name} 期号重复: {ep_id}")
         seen_ids.add(ep_id)
@@ -41,6 +47,12 @@ def main() -> None:
                 raise SystemExit(f"{f.name} quiz[{q_idx}] options 数量须在 1–4 之间且非空字符串")
             if isinstance(ans, bool) or not isinstance(ans, int) or not (0 <= ans < len(opts)):
                 raise SystemExit(f"{f.name} quiz[{q_idx}] answer 越界: {ans}")
+        bin_path = media_dir / f"{ep_id}.bin"
+        if bin_path.exists():
+            data["audio"] = {
+                "url": f"./media/{ep_id}.bin?v={sha8(bin_path)}",
+                "duration": int(durations.get(ep_id, 0)),
+            }
         episodes.append(data)
 
     # 最新期排在最前

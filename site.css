@@ -300,9 +300,10 @@ body {
 
 .ep-row {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 4px 8px;
   font-size: 0.75rem;
   color: var(--muted);
 }
@@ -310,6 +311,8 @@ body {
 .ep-badge {
   color: var(--accent);
   font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .ep-badge.is-done {
@@ -384,6 +387,188 @@ body {
   line-height: 1.6;
   color: var(--muted);
   text-wrap: balance;
+}
+
+/* 有声播放器（暖纸双主题、手机触控优先、大字不溢出） */
+.audio-card {
+  margin: 0 0 22px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.audio-lock-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+}
+
+.audio-label {
+  font-size: 0.86rem;
+  font-weight: 600;
+  color: var(--ink);
+  min-width: 0;
+}
+
+.audio-unlock-form {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.audio-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 44px;
+  padding: 0 12px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--card);
+  color: var(--ink);
+  font-family: inherit;
+  font-size: 16px; /* 防 iOS Safari 自动放大页面 */
+}
+
+.audio-input:focus {
+  outline: 2px solid var(--accent);
+  outline-offset: 0;
+}
+
+.audio-err {
+  font-size: 0.78rem;
+  color: var(--err);
+  line-height: 1.45;
+}
+
+.audio-main-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.audio-play-btn {
+  appearance: none;
+  border: 0;
+  width: 44px;
+  height: 44px;
+  border-radius: 999px;
+  background: var(--accent);
+  color: #fff;
+  font-family: inherit;
+  font-size: 15px;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  cursor: pointer;
+  transition: opacity 0.15s ease, transform 0.1s ease;
+}
+
+.audio-play-btn:active {
+  transform: scale(0.96);
+}
+
+.audio-play-btn:disabled {
+  opacity: 0.6;
+  cursor: wait;
+}
+
+.audio-progress-col {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.audio-status-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 0.75rem;
+  color: var(--muted);
+}
+
+.audio-status-text {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.audio-time {
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.audio-range {
+  width: 100%;
+  height: 30px;
+  margin: 0;
+  accent-color: var(--accent);
+  cursor: pointer;
+  background: transparent;
+}
+
+.audio-controls-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 6px;
+}
+
+.audio-seek-group,
+.audio-rate-group {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.audio-mini-btn {
+  appearance: none;
+  border: 1px solid var(--line);
+  background: var(--card);
+  color: var(--ink);
+  font-family: inherit;
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 1;
+  min-height: 36px;
+  min-width: 40px;
+  padding: 0 8px;
+  border-radius: 999px;
+  cursor: pointer;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+  transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+
+@media (pointer: coarse) {
+  .audio-mini-btn {
+    min-height: 40px;
+    padding: 0 9px;
+  }
+}
+
+.audio-mini-btn:hover {
+  background: var(--fill);
+}
+
+.audio-mini-btn.is-active {
+  background: var(--accent-wash);
+  border-color: var(--accent);
+  color: var(--accent);
+  font-weight: 700;
 }
 
 .article-body p {
