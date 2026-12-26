@@ -93,19 +93,35 @@
     return ep.quiz.reduce((acc, item, idx) => acc + (epAns[idx] === item.answer ? 1 : 0), 0);
   }
 
+  function getLocalTodayISO() {
+    const now = new Date();
+    const y = now.getFullYear();
+    const m = String(now.getMonth() + 1).padStart(2, "0");
+    const d = String(now.getDate()).padStart(2, "0");
+    return `${y}-${m}-${d}`;
+  }
+
+  function getDefaultEpisode() {
+    if (!episodes.length) return null;
+    const today = getLocalTodayISO();
+    const due = episodes.find(e => String(e.date || "") <= today);
+    return due || episodes[episodes.length - 1];
+  }
+
   function resolveEpisode() {
     if (!episodes.length) return null;
-    let hashId = (window.location.hash || "").replace(/^#/, "").trim();
+    let hashId = (window.location.hash || "").replace(/^#/, "");
     try {
       hashId = decodeURIComponent(hashId);
     } catch (_) {
       // 忽略非法编码 hash
     }
+    hashId = hashId.trim();
     if (hashId) {
       const found = episodes.find(e => e.id === hashId);
       if (found) return found;
     }
-    return episodes[0]; // 默认展示最新一期（build.py 已按期号倒序排列）
+    return getDefaultEpisode();
   }
 
   function setEpisode(id) {
@@ -115,7 +131,7 @@
       render();
     }
     closeDrawer();
-    window.scrollTo({ top: 0, behavior: "auto" });
+    window.scrollTo({ top: 0, behavior: "instant" });
   }
 
   function renderDrawer() {
@@ -124,6 +140,7 @@
     if (!list) return;
     list.innerHTML = "";
     const current = resolveEpisode();
+    const today = getLocalTodayISO();
     let passedTotal = 0;
 
     episodes.forEach(ep => {
@@ -143,7 +160,9 @@
       left.textContent = `第 ${ep.id} 期 · ${ep.date} · ${ep.topic}`;
       const badge = document.createElement("span");
       badge.className = "ep-badge" + (passed ? " is-done" : "");
-      badge.textContent = passed ? "已通关" : (read ? "已读" : "未读");
+      const statusText = passed ? "已通关" : (read ? "已读" : "未读");
+      const dateTag = ep.date === today ? "今日" : (String(ep.date || "") > today ? "预排" : "");
+      badge.textContent = dateTag ? `${dateTag} · ${statusText}` : statusText;
       row.appendChild(left);
       row.appendChild(badge);
 
@@ -223,7 +242,6 @@
           explainEl.hidden = true;
         }
         updateProg();
-        renderDrawer();
       };
 
       item.options.forEach((optText, oIdx) => {
@@ -245,6 +263,7 @@
           store.answers[ep.id][qIdx] = oIdx;
           saveStore(store);
           syncQuestionUI();
+          renderDrawer();
         });
         optsWrap.appendChild(btn);
       });
@@ -424,6 +443,8 @@
     lastDrawerOpener = (active && active !== document.body && active !== document.documentElement)
       ? active
       : document.getElementById("catalog-btn");
+    const shell = document.querySelector(".shell");
+    if (shell) shell.setAttribute("inert", "");
     bd.setAttribute("aria-hidden", "false");
     bd.classList.add("is-open");
     document.body.style.overflow = "hidden";
@@ -434,6 +455,8 @@
   function closeDrawer() {
     const bd = document.getElementById("drawer-backdrop");
     if (!bd || !bd.classList.contains("is-open")) return;
+    const shell = document.querySelector(".shell");
+    if (shell) shell.removeAttribute("inert");
     bd.classList.remove("is-open");
     bd.setAttribute("aria-hidden", "true");
     document.body.style.overflow = "";
@@ -456,7 +479,8 @@
   }
 
   document.getElementById("brand-btn").addEventListener("click", () => {
-    if (episodes.length) setEpisode(episodes[0].id);
+    const def = getDefaultEpisode();
+    if (def) setEpisode(def.id);
   });
   document.getElementById("catalog-btn").addEventListener("click", openDrawer);
   document.getElementById("drawer-close").addEventListener("click", closeDrawer);
@@ -476,6 +500,7 @@
   window.addEventListener("hashchange", () => {
     closeDrawer();
     render();
+    window.scrollTo({ top: 0, behavior: "instant" });
   });
   window.addEventListener("scroll", updateProgressBar, { passive: true });
   document.addEventListener("keydown", e => {

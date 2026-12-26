@@ -19,18 +19,27 @@ def main() -> None:
     if not files:
         raise SystemExit("未找到 episodes/*.json")
 
+    import re
+    date_re = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+    seen_ids = set()
     episodes = []
     for f in files:
         data = json.loads(f.read_text(encoding="utf-8"))
         for key in ("id", "date", "title", "blocks", "quiz"):
             if key not in data:
                 raise SystemExit(f"{f.name} 缺少必填字段: {key}")
+        ep_id = str(data["id"])
+        if ep_id in seen_ids:
+            raise SystemExit(f"{f.name} 期号重复: {ep_id}")
+        seen_ids.add(ep_id)
+        if not date_re.match(str(data["date"])):
+            raise SystemExit(f"{f.name} date 格式非法（须 YYYY-MM-DD）: {data['date']}")
         for q_idx, q_item in enumerate(data["quiz"]):
             opts = q_item.get("options") or []
             ans = q_item.get("answer")
-            if not (1 <= len(opts) <= 4):
-                raise SystemExit(f"{f.name} quiz[{q_idx}] options 数量须在 1–4 之间")
-            if not isinstance(ans, int) or not (0 <= ans < len(opts)):
+            if not (1 <= len(opts) <= 4) or any(not isinstance(o, str) or not o.strip() for o in opts):
+                raise SystemExit(f"{f.name} quiz[{q_idx}] options 数量须在 1–4 之间且非空字符串")
+            if isinstance(ans, bool) or not isinstance(ans, int) or not (0 <= ans < len(opts)):
                 raise SystemExit(f"{f.name} quiz[{q_idx}] answer 越界: {ans}")
         episodes.append(data)
 
@@ -59,7 +68,7 @@ def main() -> None:
 <meta name="apple-mobile-web-app-status-bar-style" content="default">
 <meta name="apple-mobile-web-app-title" content="认知日课">
 <meta name="description" content="每天一篇，拓展认知边界的短篇日课。">
-<title>认知日课 · 第 {latest['id']} 期</title>
+<title>认知日课</title>
 <link rel="icon" type="image/svg+xml" href="./icon.svg?v={svg_v}">
 <link rel="apple-touch-icon" sizes="180x180" href="./icon-180.png?v={ico_v}">
 <link rel="manifest" href="./manifest.webmanifest?v={man_v}">
@@ -70,9 +79,9 @@ def main() -> None:
 
   <div class="shell">
     <header class="topbar">
-      <button type="button" class="brand-btn" id="brand-btn" aria-label="回到最新一期">
+      <button type="button" class="brand-btn" id="brand-btn" aria-label="回到今日日课">
         <span class="brand-name">认知日课</span>
-        <span class="brand-meta" id="brand-meta">第 {latest['id']} 期</span>
+        <span class="brand-meta" id="brand-meta">每日一篇</span>
       </button>
       <div class="nav-actions">
         <button type="button" class="pill-btn" id="catalog-btn">目录</button>
@@ -86,11 +95,11 @@ def main() -> None:
     </main>
   </div>
 
-  <div class="drawer-backdrop" id="drawer-backdrop" role="dialog" aria-modal="true" aria-hidden="true" aria-label="往期目录">
+  <div class="drawer-backdrop" id="drawer-backdrop" role="dialog" aria-modal="true" aria-hidden="true" aria-label="日课目录">
     <div class="drawer">
       <div class="drawer-head">
         <div>
-          <h2 class="drawer-title">往期目录</h2>
+          <h2 class="drawer-title">日课目录</h2>
           <div class="drawer-summary" id="drawer-summary"></div>
         </div>
         <button type="button" class="pill-btn" id="drawer-close">关闭</button>
