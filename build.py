@@ -29,9 +29,13 @@ def main() -> None:
     episodes = []
     for f in files:
         data = json.loads(f.read_text(encoding="utf-8"))
-        for key in ("id", "date", "title", "blocks", "quiz"):
+        for key in ("id", "date", "topic", "title", "blocks", "quiz"):
             if key not in data:
                 raise SystemExit(f"{f.name} 缺少必填字段: {key}")
+        if not isinstance(data["topic"], str) or not data["topic"].strip():
+            raise SystemExit(f"{f.name} topic 须为非空字符串")
+        if not isinstance(data["blocks"], list) or not data["blocks"]:
+            raise SystemExit(f"{f.name} blocks 不能为空")
         ep_id = str(data["id"])
         if not re.match(r"^[0-9]{3}$", ep_id):
             raise SystemExit(f"{f.name} 期号格式非法（须 3 位数字）: {ep_id}")
@@ -41,18 +45,48 @@ def main() -> None:
         if not date_re.match(str(data["date"])):
             raise SystemExit(f"{f.name} date 格式非法（须 YYYY-MM-DD）: {data['date']}")
         for q_idx, q_item in enumerate(data["quiz"]):
+            if not isinstance(q_item.get("q"), str) or not q_item["q"].strip():
+                raise SystemExit(f"{f.name} quiz[{q_idx}] 缺少题干 q")
+            if not isinstance(q_item.get("explain"), str) or not q_item["explain"].strip():
+                raise SystemExit(f"{f.name} quiz[{q_idx}] 缺少解析 explain")
             opts = q_item.get("options") or []
             ans = q_item.get("answer")
             if not (1 <= len(opts) <= 4) or any(not isinstance(o, str) or not o.strip() for o in opts):
                 raise SystemExit(f"{f.name} quiz[{q_idx}] options 数量须在 1–4 之间且非空字符串")
             if isinstance(ans, bool) or not isinstance(ans, int) or not (0 <= ans < len(opts)):
                 raise SystemExit(f"{f.name} quiz[{q_idx}] answer 越界: {ans}")
-        bin_path = media_dir / f"{ep_id}.bin"
-        if bin_path.exists():
+        meta_entry = durations.get(ep_id)
+        bin_path = None
+        dur_sec = 0
+        all_bins = sorted(media_dir.glob(f"{ep_id}.*.bin"))
+        legacy_bin = media_dir / f"{ep_id}.bin"
+        if legacy_bin.exists():
+            all_bins.append(legacy_bin)
+        if len(all_bins) > 1:
+            raise SystemExit(f"{f.name} 在 media/ 下存在多个同期限密文文件，请先清理脏文件: {[b.name for b in all_bins]}")
+        if isinstance(meta_entry, dict):
+            dur_sec = int(meta_entry.get("duration", 0))
+            cand_file = meta_entry.get("file")
+            if cand_file and (media_dir / cand_file).exists():
+                bin_path = media_dir / cand_file
+        elif meta_entry is not None:
+            dur_sec = int(meta_entry)
+        if bin_path is None and len(all_bins) == 1:
+            bin_path = all_bins[0]
+        if bin_path is not None and bin_path.exists():
+            raw_head = bin_path.read_bytes()[:4]
+            if bin_path.stat().st_size < 48 or raw_head != b"ZPD1":
+                raise SystemExit(f"{f.name} 对应密文头校验失败: {bin_path.name}")
+            bin_name = bin_path.name
+            bin_hash = sha8(bin_path)
             data["audio"] = {
-                "url": f"./media/{ep_id}.bin?v={sha8(bin_path)}",
-                "duration": int(durations.get(ep_id, 0)),
+                "url": f"./media/{bin_name}?v={bin_hash}",
+                "file": bin_name,
+                "bytes": bin_path.stat().st_size,
+                "duration": dur_sec,
             }
+        else:
+            data.pop("audio", None)
         episodes.append(data)
 
     # 最新期排在最前

@@ -327,12 +327,23 @@
   let decryptAbortCtrl = null;
   let audioLoadGen = 0;
   let audioBusy = false;
+  let audioLoadPct = 0;
   let audioErrorMsg = "";
   let audioStatusMsg = "";
   let audioUnlockOpen = false;
   let audioPendingSeekEpId = null;
   let lastPosSavedAt = 0;
   let audioUI = null;
+  let primingAudio = false;
+  let audioGesturePrimed = false;
+  // 50ms 合法 8kHz 8-bit 静音 WAV，用于 iOS/WKWebView 点击手势同步预热
+  const SILENT_WAV_URI = "data:audio/wav;base64,UklGRrQBAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YZABAACAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICA";
+  const AUDIO_CACHE_NAME = "zpd-audio-bin-v2";
+  const CDN_BASES = [
+    { label: "加速线路", base: "https://cdn.jsdelivr.net/gh/hueyluox/zpd-daily@main/media/" },
+    { label: "源站线路", base: "./media/" },
+    { label: "备用线路", base: "https://fastly.jsdelivr.net/gh/hueyluox/zpd-daily@main/media/" }
+  ];
 
   function formatTime(sec) {
     if (!Number.isFinite(sec) || sec < 0) return "00:00";
@@ -358,7 +369,8 @@
   }
 
   function saveCurrentAudioPos(force) {
-    if (!currentAudioEp || !currentBlobUrl) return;
+    if (primingAudio || !currentAudioEp || !currentBlobUrl) return;
+    if (audioPendingSeekEpId === currentAudioEp.id) return;
     const now = Date.now();
     if (!force && now - lastPosSavedAt < 3000) return;
     const dur = Number.isFinite(audioEl.duration) ? audioEl.duration : 0;
@@ -394,6 +406,7 @@
     }
     audioLoadGen++;
     saveCurrentAudioPos(true);
+    primingAudio = false;
     audioEl.pause();
     audioEl.removeAttribute("src");
     audioEl.load();
@@ -404,6 +417,7 @@
     currentAudioEp = null;
     audioPendingSeekEpId = null;
     audioBusy = false;
+    audioLoadPct = 0;
     audioStatusMsg = "";
     clearMediaSession();
   }
@@ -441,22 +455,221 @@
     }
   }
 
-  async function decryptAudioBlob(url, passcode, signal) {
+  function isValidEncryptedBin(buf, expectedBytes) {
+    if (!buf || buf.byteLength < 48) return false;
+    if (expectedBytes && Number(expectedBytes) > 0 && buf.byteLength !== Number(expectedBytes)) return false;
+    const v = new Uint8Array(buf, 0, 4);
+    return v[0] === 90 && v[1] === 80 && v[2] === 68 && v[3] === 49; // "ZPD1"
+  }
+
+  function buildAudioSources(audioMeta) {
+    const file = audioMeta && audioMeta.file ? String(audioMeta.file) : "";
+    const localUrl = audioMeta && audioMeta.url ? String(audioMeta.url) : "";
+    const isOnlinePages = window.location.hostname === "hueyluox.github.io";
+    const isContentHashed = /^\d{3}\.[0-9a-f]{8}\.bin$/i.test(file);
+    if (!file || !isOnlinePages || !isContentHashed) {
+      return [{ label: "源站", url: localUrl }];
+    }
+    return CDN_BASES.map(item => ({
+      label: item.label,
+      url: item.base === "./media/" ? localUrl : (item.base + encodeURIComponent(file))
+    }));
+  }
+
+  async function pruneOldAudioCacheBuckets() {
+    if (!("caches" in window)) return;
+    try {
+      const names = await caches.keys();
+      for (const name of names) {
+        if (name.startsWith("zpd-audio-bin-") && name !== AUDIO_CACHE_NAME) {
+          caches.delete(name).catch(() => {});
+        }
+      }
+    } catch (_) {}
+  }
+
+  async function readCachedBin(cacheKey, expectedBytes) {
+    if (!("caches" in window)) return null;
+    try {
+      const cache = await caches.open(AUDIO_CACHE_NAME);
+      const hit = await cache.match(cacheKey);
+      if (!hit || !hit.ok) return null;
+      const buf = await hit.arrayBuffer();
+      if (!isValidEncryptedBin(buf, expectedBytes)) {
+        cache.delete(cacheKey).catch(() => {});
+        return null;
+      }
+      return buf;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  async function writeCachedBin(cacheKey, buf, epId) {
+    if (!("caches" in window)) return;
+    try {
+      pruneOldAudioCacheBuckets();
+      const cache = await caches.open(AUDIO_CACHE_NAME);
+      const keys = await cache.keys();
+      const prefix = new URL(`./media/${epId}.`, window.location.href).href;
+      for (const req of keys) {
+        if (req.url.startsWith(prefix) && req.url !== cacheKey) {
+          cache.delete(req).catch(() => {});
+        }
+      }
+      await cache.put(cacheKey, new Response(buf.slice(0), {
+        headers: { "Content-Type": "application/octet-stream" }
+      }));
+    } catch (_) {
+      // 隐私浏览或配额不足时忽略缓存写入
+    }
+  }
+
+  function formatMB(bytes) {
+    return (bytes / (1024 * 1024)).toFixed(1);
+  }
+
+  async function fetchOneSourceWithProgress(url, expectedBytes, outerSignal, onProgress) {
+    const ctrl = new AbortController();
+    let timedOut = false;
+    let stallTimer = null;
+    let totalTimer = null;
+    let activeReader = null;
+    const abortAll = (isTimeout) => {
+      if (isTimeout) timedOut = true;
+      if (activeReader) {
+        activeReader.cancel().catch(() => {});
+        activeReader = null;
+      }
+      ctrl.abort();
+    };
+    const armStall = (ms) => {
+      if (stallTimer) clearTimeout(stallTimer);
+      stallTimer = setTimeout(() => abortAll(true), ms);
+    };
+    const onOuterAbort = () => abortAll(false);
+    if (outerSignal) {
+      if (outerSignal.aborted) {
+        const e = new Error("ABORTED");
+        e.name = "AbortError";
+        throw e;
+      }
+      outerSignal.addEventListener("abort", onOuterAbort, { once: true });
+    }
+    try {
+      // 单源总超时 45 秒（防慢滴流无限挂死），响应头最多等 6 秒
+      totalTimer = setTimeout(() => abortAll(true), 45000);
+      armStall(6000);
+      const resp = await fetch(url, { signal: ctrl.signal, cache: "no-store" });
+      if (!resp.ok) {
+        throw new Error("HTTP_" + resp.status);
+      }
+      const cl = Number(resp.headers.get("content-length") || 0);
+      const total = cl > 0 ? cl : (Number(expectedBytes) || 0);
+      if (!resp.body || typeof resp.body.getReader !== "function") {
+        armStall(20000);
+        const buf = await resp.arrayBuffer();
+        if (onProgress) onProgress(buf.byteLength, total || buf.byteLength);
+        return buf;
+      }
+      const reader = resp.body.getReader();
+      activeReader = reader;
+      const chunks = [];
+      let received = 0;
+      let lastReportAt = 0;
+      armStall(9000);
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value && value.byteLength) {
+          chunks.push(value);
+          received += value.byteLength;
+          armStall(9000);
+          const now = Date.now();
+          if (onProgress && (now - lastReportAt >= 120 || (total > 0 && received >= total))) {
+            lastReportAt = now;
+            onProgress(received, total);
+          }
+        }
+      }
+      activeReader = null;
+      const out = new Uint8Array(received);
+      let offset = 0;
+      for (const c of chunks) {
+        out.set(c, offset);
+        offset += c.byteLength;
+      }
+      return out.buffer;
+    } catch (err) {
+      if (outerSignal && outerSignal.aborted) {
+        const e = new Error("ABORTED");
+        e.name = "AbortError";
+        throw e;
+      }
+      if (timedOut) {
+        throw new Error("SOURCE_TIMEOUT");
+      }
+      throw err;
+    } finally {
+      if (stallTimer) clearTimeout(stallTimer);
+      if (totalTimer) clearTimeout(totalTimer);
+      if (activeReader) activeReader.cancel().catch(() => {});
+      if (outerSignal) outerSignal.removeEventListener("abort", onOuterAbort);
+    }
+  }
+
+  async function decryptAudioBlob(ep, passcode, signal, onStatus) {
     if (!window.crypto || !window.crypto.subtle) {
       throw new Error("NO_WEB_CRYPTO");
     }
-    const resp = await fetch(url, { signal });
-    if (!resp.ok) {
-      throw new Error("HTTP_" + resp.status);
+    const audioMeta = ep.audio;
+    const expectedBytes = Number(audioMeta.bytes || 0);
+    const cacheKey = new URL(audioMeta.url, window.location.href).href;
+    let buf = await readCachedBin(cacheKey, expectedBytes);
+    if (buf) {
+      if (onStatus) onStatus("已命中本地缓存，正在解密…", 96);
+    } else {
+      const sources = buildAudioSources(audioMeta);
+      let lastErr = null;
+      for (let i = 0; i < sources.length; i++) {
+        const src = sources[i];
+        if (onStatus) onStatus(`正在连接${src.label}…`, 4);
+        try {
+          const cand = await fetchOneSourceWithProgress(src.url, expectedBytes, signal, (got, total) => {
+            if (!onStatus) return;
+            if (total > 0) {
+              const pct = Math.min(95, Math.max(5, Math.round((got / total) * 95)));
+              onStatus(`下载中 ${Math.min(100, Math.round((got / total) * 100))}%（${formatMB(got)}/${formatMB(total)} MB）`, pct);
+            } else {
+              onStatus(`下载中 ${formatMB(got)} MB…`, 35);
+            }
+          });
+          if (!isValidEncryptedBin(cand, expectedBytes)) {
+            throw new Error("BAD_PAYLOAD");
+          }
+          buf = cand;
+          writeCachedBin(cacheKey, buf, ep.id);
+          break;
+        } catch (err) {
+          if (err && err.name === "AbortError") throw err;
+          lastErr = err;
+          if (i < sources.length - 1 && onStatus) {
+            onStatus(`${src.label}较慢，自动切换${sources[i + 1].label}…`, 8);
+          }
+        }
+      }
+      if (!buf) {
+        throw lastErr || new Error("FETCH_FAILED");
+      }
     }
-    const buf = await resp.arrayBuffer();
-    if (buf.byteLength < 48) {
-      throw new Error("BAD_PAYLOAD");
-    }
-    const view = new Uint8Array(buf);
-    const magic = String.fromCharCode(view[0], view[1], view[2], view[3]);
-    if (magic !== "ZPD1") {
-      throw new Error("BAD_MAGIC");
+
+    if (onStatus) onStatus("下载完成，正在解密音频…", 97);
+    // 用短 timer 替代纯 rAF，防止手机息屏或切后台时永远卡住解密
+    await new Promise(r => setTimeout(r, 20));
+    if (signal && signal.aborted) {
+      const e = new Error("ABORTED");
+      e.name = "AbortError";
+      throw e;
     }
     const salt = new Uint8Array(buf, 4, 16);
     const iv = new Uint8Array(buf, 20, 12);
@@ -482,6 +695,7 @@
     } catch (_) {
       throw new Error("DECRYPT_FAILED");
     }
+    if (onStatus) onStatus("准备起播…", 100);
     return new Blob([plain], { type: "audio/mpeg" });
   }
 
@@ -490,9 +704,14 @@
     const isLoaded = currentAudioEp && currentAudioEp.id === ep.id && Boolean(currentBlobUrl);
     const playing = isLoaded && !audioEl.paused;
     if (audioUI.playBtn) {
-      audioUI.playBtn.disabled = audioBusy;
-      audioUI.playBtn.textContent = audioBusy ? "…" : (playing ? "❚❚" : "▶");
-      audioUI.playBtn.setAttribute("aria-label", playing ? "暂停播放" : "开始播放");
+      audioUI.playBtn.disabled = false;
+      audioUI.playBtn.classList.toggle("is-busy", audioBusy);
+      audioUI.playBtn.textContent = audioBusy ? "✕" : (playing ? "❚❚" : "▶");
+      audioUI.playBtn.setAttribute("aria-label", audioBusy ? "取消加载" : (playing ? "暂停播放" : "开始播放"));
+    }
+    if (audioUI.loadTrack && audioUI.loadFill) {
+      audioUI.loadTrack.hidden = !audioBusy;
+      audioUI.loadFill.style.width = `${Math.max(0, Math.min(100, audioLoadPct))}%`;
     }
     const dur = isLoaded && Number.isFinite(audioEl.duration) && audioEl.duration > 0
       ? audioEl.duration
@@ -530,7 +749,13 @@
 
   async function ensureAndPlayEpisodeAudio(ep, autoPlay) {
     if (!ep || !ep.audio || !ep.audio.url || !store.audioKey) return;
-    if (audioBusy && currentAudioEp && currentAudioEp.id === ep.id) return;
+    if (audioBusy && currentAudioEp && currentAudioEp.id === ep.id) {
+      // 加载中再点一次按钮可随时取消，不再死锁
+      releaseAudio();
+      audioErrorMsg = "已取消加载，随时可再点 ▶ 重试";
+      syncAudioUI(ep);
+      return;
+    }
     if (currentAudioEp && currentAudioEp.id === ep.id && currentBlobUrl) {
       if (autoPlay) {
         if (audioEl.paused) {
@@ -556,21 +781,53 @@
     currentAudioEp = ep;
     audioPendingSeekEpId = ep.id;
     audioBusy = true;
+    audioLoadPct = 3;
     audioErrorMsg = "";
-    audioStatusMsg = "正在拉取并解密音频…";
+    audioStatusMsg = "正在连接音频源…";
     syncAudioUI(ep);
+
+    // 在点击手势同步栈内静音预热一次 audioEl，防止 iOS Safari / 飞书内置浏览器异步下载完后拦截自动起播
+    if (autoPlay && !audioGesturePrimed) {
+      try {
+        primingAudio = true;
+        audioEl.src = SILENT_WAV_URI;
+        const p = audioEl.play();
+        if (p && typeof p.then === "function") {
+          p.then(() => {
+            audioGesturePrimed = true;
+            if (myGen === audioLoadGen && primingAudio && !currentBlobUrl) {
+              audioEl.pause();
+            }
+            if (myGen === audioLoadGen) primingAudio = false;
+          }).catch(() => {
+            if (myGen === audioLoadGen) primingAudio = false;
+          });
+        } else {
+          primingAudio = false;
+        }
+      } catch (_) {
+        primingAudio = false;
+      }
+    }
 
     const ctrl = new AbortController();
     decryptAbortCtrl = ctrl;
     try {
-      const blob = await decryptAudioBlob(ep.audio.url, store.audioKey, ctrl.signal);
+      const blob = await decryptAudioBlob(ep, store.audioKey, ctrl.signal, (msg, pct) => {
+        if (myGen !== audioLoadGen) return;
+        audioStatusMsg = msg;
+        audioLoadPct = pct;
+        syncAudioUI(ep);
+      });
       if (myGen !== audioLoadGen) return;
       const blobUrl = URL.createObjectURL(blob);
+      primingAudio = false;
       currentBlobUrl = blobUrl;
       audioEl.src = blobUrl;
       applyPlaybackRate();
       updateMediaSession(ep);
       audioBusy = false;
+      audioLoadPct = 0;
       audioStatusMsg = "";
       syncAudioUI(ep);
       if (autoPlay) {
@@ -590,7 +847,10 @@
     } catch (err) {
       if (myGen !== audioLoadGen) return;
       if (err && err.name === "AbortError") return;
+      primingAudio = false;
       audioBusy = false;
+      audioLoadPct = 0;
+      audioStatusMsg = "";
       currentAudioEp = null;
       audioPendingSeekEpId = null;
       if (err && err.message === "NO_WEB_CRYPTO") {
@@ -615,10 +875,11 @@
   }
 
   function applyPendingSeek() {
-    if (!currentAudioEp || audioPendingSeekEpId !== currentAudioEp.id) return;
+    if (primingAudio || !currentAudioEp || !currentBlobUrl || audioPendingSeekEpId !== currentAudioEp.id) return;
     if (!Number.isFinite(audioEl.duration) || audioEl.duration <= 0) return;
     const saved = Number(store.audioPos[currentAudioEp.id] || 0);
     if (saved > 2 && saved < audioEl.duration - 2) {
+      if (!audioEl.seekable || audioEl.seekable.length === 0) return;
       try {
         audioEl.currentTime = saved;
       } catch (_) {
@@ -629,52 +890,53 @@
   }
 
   audioEl.addEventListener("loadedmetadata", () => {
-    if (!currentAudioEp) return;
+    if (primingAudio || !currentAudioEp || !currentBlobUrl) return;
     applyPlaybackRate();
     applyPendingSeek();
     syncAudioUI(currentAudioEp);
   });
   audioEl.addEventListener("canplay", () => {
-    if (!currentAudioEp) return;
+    if (primingAudio || !currentAudioEp || !currentBlobUrl) return;
     applyPendingSeek();
     syncAudioUI(currentAudioEp);
   });
   audioEl.addEventListener("play", () => {
+    if (primingAudio || !currentAudioEp || !currentBlobUrl) return;
+    audioGesturePrimed = true;
     audioErrorMsg = "";
     applyPlaybackRate();
     if ("mediaSession" in navigator) {
       try { navigator.mediaSession.playbackState = "playing"; } catch (_) {}
     }
-    if (currentAudioEp) syncAudioUI(currentAudioEp);
+    syncAudioUI(currentAudioEp);
   });
   audioEl.addEventListener("pause", () => {
+    if (primingAudio || !currentAudioEp || !currentBlobUrl) return;
     saveCurrentAudioPos(true);
     if ("mediaSession" in navigator) {
       try { navigator.mediaSession.playbackState = "paused"; } catch (_) {}
     }
-    if (currentAudioEp) syncAudioUI(currentAudioEp);
+    syncAudioUI(currentAudioEp);
   });
   audioEl.addEventListener("timeupdate", () => {
+    if (primingAudio || !currentAudioEp || !currentBlobUrl) return;
     saveCurrentAudioPos(false);
-    if (currentAudioEp) syncAudioUI(currentAudioEp);
+    syncAudioUI(currentAudioEp);
   });
   audioEl.addEventListener("ended", () => {
-    if (currentAudioEp) {
-      delete store.audioPos[currentAudioEp.id];
-      saveStore(store);
-      syncAudioUI(currentAudioEp);
-    }
+    if (primingAudio || !currentAudioEp || !currentBlobUrl) return;
+    delete store.audioPos[currentAudioEp.id];
+    saveStore(store);
+    syncAudioUI(currentAudioEp);
   });
   audioEl.addEventListener("error", () => {
-    if (!currentAudioEp) return;
-    const failedEp = currentAudioEp;
-    audioEl.removeAttribute("src");
-    if (currentBlobUrl) {
-      URL.revokeObjectURL(currentBlobUrl);
-      currentBlobUrl = null;
+    if (primingAudio) {
+      primingAudio = false;
+      return;
     }
-    currentAudioEp = null;
-    audioBusy = false;
+    if (!currentAudioEp || !currentBlobUrl) return;
+    const failedEp = currentAudioEp;
+    releaseAudio();
     audioErrorMsg = "音频解码异常，请再点一次播放重试";
     syncAudioUI(failedEp);
   });
@@ -815,6 +1077,14 @@
     mainRow.append(playBtn, progCol);
     mountEl.appendChild(mainRow);
 
+    const loadTrack = document.createElement("div");
+    loadTrack.className = "audio-load-track";
+    loadTrack.hidden = true;
+    const loadFill = document.createElement("div");
+    loadFill.className = "audio-load-fill";
+    loadTrack.appendChild(loadFill);
+    mountEl.appendChild(loadTrack);
+
     const errEl = document.createElement("div");
     errEl.className = "audio-err";
     errEl.setAttribute("aria-live", "polite");
@@ -880,6 +1150,8 @@
       mount: mountEl,
       playBtn,
       statusEl,
+      loadTrack,
+      loadFill,
       errEl,
       timeEl,
       rangeEl,

@@ -1,8 +1,11 @@
 *.mp3
+*.flac
 *.wav
 *.m4a
 *.pt
 *passcode*
 *.tmp_*
+__pycache__/
+*.pyc
 下次打开先读.md
 .DS_Store
