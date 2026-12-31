@@ -56,33 +56,35 @@ def main() -> None:
             if isinstance(ans, bool) or not isinstance(ans, int) or not (0 <= ans < len(opts)):
                 raise SystemExit(f"{f.name} quiz[{q_idx}] answer 越界: {ans}")
         meta_entry = durations.get(ep_id)
-        bin_path = None
+        audio_path = None
         dur_sec = 0
-        all_bins = sorted(media_dir.glob(f"{ep_id}.*.bin"))
-        legacy_bin = media_dir / f"{ep_id}.bin"
-        if legacy_bin.exists():
-            all_bins.append(legacy_bin)
-        if len(all_bins) > 1:
-            raise SystemExit(f"{f.name} 在 media/ 下存在多个同期限密文文件，请先清理脏文件: {[b.name for b in all_bins]}")
+        all_mp3s = sorted(media_dir.glob(f"{ep_id}.*.mp3"))
+        legacy_mp3 = media_dir / f"{ep_id}.mp3"
+        if legacy_mp3.exists():
+            all_mp3s.append(legacy_mp3)
+        if len(all_mp3s) > 1:
+            raise SystemExit(f"{f.name} 在 media/ 下存在多个同期 MP3 文件，请先清理脏文件: {[b.name for b in all_mp3s]}")
         if isinstance(meta_entry, dict):
             dur_sec = int(meta_entry.get("duration", 0))
             cand_file = meta_entry.get("file")
-            if cand_file and (media_dir / cand_file).exists():
-                bin_path = media_dir / cand_file
+            if cand_file and cand_file.endswith(".mp3") and (media_dir / cand_file).exists():
+                audio_path = media_dir / cand_file
         elif meta_entry is not None:
             dur_sec = int(meta_entry)
-        if bin_path is None and len(all_bins) == 1:
-            bin_path = all_bins[0]
-        if bin_path is not None and bin_path.exists():
-            raw_head = bin_path.read_bytes()[:4]
-            if bin_path.stat().st_size < 48 or raw_head != b"ZPD1":
-                raise SystemExit(f"{f.name} 对应密文头校验失败: {bin_path.name}")
-            bin_name = bin_path.name
-            bin_hash = sha8(bin_path)
+        if audio_path is None and len(all_mp3s) == 1:
+            audio_path = all_mp3s[0]
+        if audio_path is not None and audio_path.exists():
+            raw_head = audio_path.read_bytes()[:4]
+            is_id3 = raw_head[:3] == b"ID3"
+            is_mpeg_sync = len(raw_head) >= 2 and raw_head[0] == 0xFF and (raw_head[1] & 0xE0) == 0xE0
+            if audio_path.stat().st_size < 1024 or not (is_id3 or is_mpeg_sync):
+                raise SystemExit(f"{f.name} 对应 MP3 头校验失败: {audio_path.name}")
+            audio_name = audio_path.name
+            audio_hash = sha8(audio_path)
             data["audio"] = {
-                "url": f"./media/{bin_name}?v={bin_hash}",
-                "file": bin_name,
-                "bytes": bin_path.stat().st_size,
+                "url": f"./media/{audio_name}?v={audio_hash}",
+                "file": audio_name,
+                "bytes": audio_path.stat().st_size,
                 "duration": dur_sec,
             }
         else:

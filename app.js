@@ -4,7 +4,6 @@
   const STORE_KEY = "zpd_daily_v1";
   const LETTERS = ["A", "B", "C", "D"];
   const RATES = [1, 1.25, 1.5, 1.75, 2];
-  const PBKDF2_ITERS = 210000;
   const episodes = Array.isArray(window.ZPD_EPISODES) ? window.ZPD_EPISODES.slice() : [];
 
   function isPlainObject(v) {
@@ -22,12 +21,11 @@
         size: safe.size === "lg" ? "lg" : "normal",
         answers: isPlainObject(safe.answers) ? safe.answers : {},
         read: isPlainObject(safe.read) ? safe.read : {},
-        audioKey: typeof safe.audioKey === "string" ? safe.audioKey : "",
         rate: RATES.includes(rateNum) ? rateNum : 1,
         audioPos: isPlainObject(safe.audioPos) ? safe.audioPos : {}
       };
     } catch (_) {
-      return { theme: "light", size: "normal", answers: {}, read: {}, audioKey: "", rate: 1, audioPos: {} };
+      return { theme: "light", size: "normal", answers: {}, read: {}, rate: 1, audioPos: {} };
     }
   }
 
@@ -283,23 +281,12 @@
     container.appendChild(section);
   }
 
-  function consumeUnlockHash() {
+  // 兼容旧链接中的 #unlock=... 参数，静默剥离不影响期号定位
+  function stripLegacyUnlockHash() {
     const rawHash = (window.location.hash || "").replace(/^#/, "");
-    if (!rawHash || rawHash.indexOf("unlock=") === -1) return false;
+    if (!rawHash || rawHash.indexOf("unlock=") === -1) return;
     const parts = rawHash.split("&").filter(Boolean);
-    let foundKey = "";
-    const kept = [];
-    for (const part of parts) {
-      if (part.startsWith("unlock=")) {
-        try {
-          foundKey = decodeURIComponent(part.slice(7)).trim();
-        } catch (_) {
-          foundKey = part.slice(7).trim();
-        }
-      } else {
-        kept.push(part);
-      }
-    }
+    const kept = parts.filter(part => !part.startsWith("unlock="));
     const nextUrl = kept.length
       ? window.location.pathname + window.location.search + "#" + kept.join("&")
       : window.location.pathname + window.location.search;
@@ -308,14 +295,6 @@
     } catch (_) {
       // 忽略受限环境
     }
-    if (foundKey) {
-      store.audioKey = foundKey;
-      saveStore(store);
-      audioErrorMsg = "";
-      audioUnlockOpen = false;
-      return true;
-    }
-    return false;
   }
 
   // 单例音频播放器状态（避免切期内存泄漏）
@@ -324,13 +303,12 @@
   audioEl.playsInline = true;
   let currentAudioEp = null;
   let currentBlobUrl = null;
-  let decryptAbortCtrl = null;
+  let fetchAbortCtrl = null;
   let audioLoadGen = 0;
   let audioBusy = false;
   let audioLoadPct = 0;
   let audioErrorMsg = "";
   let audioStatusMsg = "";
-  let audioUnlockOpen = false;
   let audioPendingSeekEpId = null;
   let lastPosSavedAt = 0;
   let audioUI = null;
@@ -338,7 +316,7 @@
   let audioGesturePrimed = false;
   // 50ms 合法 8kHz 8-bit 静音 WAV，用于 iOS/WKWebView 点击手势同步预热
   const SILENT_WAV_URI = "data:audio/wav;base64,UklGRrQBAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YZABAACAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICA";
-  const AUDIO_CACHE_NAME = "zpd-audio-bin-v2";
+  const AUDIO_CACHE_NAME = "zpd-audio-mp3-v1";
   const CDN_BASES = [
     { label: "加速线路", base: "https://cdn.jsdelivr.net/gh/hueyluox/zpd-daily@main/media/" },
     { label: "源站线路", base: "./media/" },
@@ -400,9 +378,9 @@
   }
 
   function releaseAudio() {
-    if (decryptAbortCtrl) {
-      decryptAbortCtrl.abort();
-      decryptAbortCtrl = null;
+    if (fetchAbortCtrl) {
+      fetchAbortCtrl.abort();
+      fetchAbortCtrl = null;
     }
     audioLoadGen++;
     saveCurrentAudioPos(true);
@@ -455,18 +433,20 @@
     }
   }
 
-  function isValidEncryptedBin(buf, expectedBytes) {
-    if (!buf || buf.byteLength < 48) return false;
+  function isValidMp3Buffer(buf, expectedBytes) {
+    if (!buf || buf.byteLength < 1024) return false;
     if (expectedBytes && Number(expectedBytes) > 0 && buf.byteLength !== Number(expectedBytes)) return false;
     const v = new Uint8Array(buf, 0, 4);
-    return v[0] === 90 && v[1] === 80 && v[2] === 68 && v[3] === 49; // "ZPD1"
+    const isId3 = v[0] === 0x49 && v[1] === 0x44 && v[2] === 0x33;
+    const isMpegSync = v[0] === 0xff && (v[1] & 0xe0) === 0xe0;
+    return isId3 || isMpegSync;
   }
 
   function buildAudioSources(audioMeta) {
     const file = audioMeta && audioMeta.file ? String(audioMeta.file) : "";
     const localUrl = audioMeta && audioMeta.url ? String(audioMeta.url) : "";
     const isOnlinePages = window.location.hostname === "hueyluox.github.io";
-    const isContentHashed = /^\d{3}\.[0-9a-f]{8}\.bin$/i.test(file);
+    const isContentHashed = /^\d{3}\.[0-9a-f]{8}\.mp3$/i.test(file);
     if (!file || !isOnlinePages || !isContentHashed) {
       return [{ label: "源站", url: localUrl }];
     }
@@ -481,21 +461,21 @@
     try {
       const names = await caches.keys();
       for (const name of names) {
-        if (name.startsWith("zpd-audio-bin-") && name !== AUDIO_CACHE_NAME) {
+        if ((name.startsWith("zpd-audio-bin-") || name.startsWith("zpd-audio-mp3-")) && name !== AUDIO_CACHE_NAME) {
           caches.delete(name).catch(() => {});
         }
       }
     } catch (_) {}
   }
 
-  async function readCachedBin(cacheKey, expectedBytes) {
+  async function readCachedAudio(cacheKey, expectedBytes) {
     if (!("caches" in window)) return null;
     try {
       const cache = await caches.open(AUDIO_CACHE_NAME);
       const hit = await cache.match(cacheKey);
       if (!hit || !hit.ok) return null;
       const buf = await hit.arrayBuffer();
-      if (!isValidEncryptedBin(buf, expectedBytes)) {
+      if (!isValidMp3Buffer(buf, expectedBytes)) {
         cache.delete(cacheKey).catch(() => {});
         return null;
       }
@@ -505,7 +485,7 @@
     }
   }
 
-  async function writeCachedBin(cacheKey, buf, epId) {
+  async function writeCachedAudio(cacheKey, buf, epId) {
     if (!("caches" in window)) return;
     try {
       pruneOldAudioCacheBuckets();
@@ -518,7 +498,7 @@
         }
       }
       await cache.put(cacheKey, new Response(buf.slice(0), {
-        headers: { "Content-Type": "application/octet-stream" }
+        headers: { "Content-Type": "audio/mpeg" }
       }));
     } catch (_) {
       // 隐私浏览或配额不足时忽略缓存写入
@@ -618,16 +598,13 @@
     }
   }
 
-  async function decryptAudioBlob(ep, passcode, signal, onStatus) {
-    if (!window.crypto || !window.crypto.subtle) {
-      throw new Error("NO_WEB_CRYPTO");
-    }
+  async function loadAudioBlob(ep, signal, onStatus) {
     const audioMeta = ep.audio;
     const expectedBytes = Number(audioMeta.bytes || 0);
     const cacheKey = new URL(audioMeta.url, window.location.href).href;
-    let buf = await readCachedBin(cacheKey, expectedBytes);
+    let buf = await readCachedAudio(cacheKey, expectedBytes);
     if (buf) {
-      if (onStatus) onStatus("已命中本地缓存，正在解密…", 96);
+      if (onStatus) onStatus("已命中本地缓存，准备起播…", 98);
     } else {
       const sources = buildAudioSources(audioMeta);
       let lastErr = null;
@@ -638,17 +615,17 @@
           const cand = await fetchOneSourceWithProgress(src.url, expectedBytes, signal, (got, total) => {
             if (!onStatus) return;
             if (total > 0) {
-              const pct = Math.min(95, Math.max(5, Math.round((got / total) * 95)));
+              const pct = Math.min(96, Math.max(5, Math.round((got / total) * 96)));
               onStatus(`下载中 ${Math.min(100, Math.round((got / total) * 100))}%（${formatMB(got)}/${formatMB(total)} MB）`, pct);
             } else {
               onStatus(`下载中 ${formatMB(got)} MB…`, 35);
             }
           });
-          if (!isValidEncryptedBin(cand, expectedBytes)) {
+          if (!isValidMp3Buffer(cand, expectedBytes)) {
             throw new Error("BAD_PAYLOAD");
           }
           buf = cand;
-          writeCachedBin(cacheKey, buf, ep.id);
+          writeCachedAudio(cacheKey, buf, ep.id);
           break;
         } catch (err) {
           if (err && err.name === "AbortError") throw err;
@@ -662,41 +639,13 @@
         throw lastErr || new Error("FETCH_FAILED");
       }
     }
-
-    if (onStatus) onStatus("下载完成，正在解密音频…", 97);
-    // 用短 timer 替代纯 rAF，防止手机息屏或切后台时永远卡住解密
-    await new Promise(r => setTimeout(r, 20));
     if (signal && signal.aborted) {
       const e = new Error("ABORTED");
       e.name = "AbortError";
       throw e;
     }
-    const salt = new Uint8Array(buf, 4, 16);
-    const iv = new Uint8Array(buf, 20, 12);
-    const data = new Uint8Array(buf, 32);
-    const enc = new TextEncoder();
-    const baseKey = await window.crypto.subtle.importKey(
-      "raw",
-      enc.encode(passcode),
-      "PBKDF2",
-      false,
-      ["deriveKey"]
-    );
-    const aesKey = await window.crypto.subtle.deriveKey(
-      { name: "PBKDF2", salt, iterations: PBKDF2_ITERS, hash: "SHA-256" },
-      baseKey,
-      { name: "AES-GCM", length: 256 },
-      false,
-      ["decrypt"]
-    );
-    let plain;
-    try {
-      plain = await window.crypto.subtle.decrypt({ name: "AES-GCM", iv }, aesKey, data);
-    } catch (_) {
-      throw new Error("DECRYPT_FAILED");
-    }
     if (onStatus) onStatus("准备起播…", 100);
-    return new Blob([plain], { type: "audio/mpeg" });
+    return new Blob([buf], { type: "audio/mpeg" });
   }
 
   function syncAudioUI(ep) {
@@ -729,11 +678,12 @@
       audioUI.rangeEl.value = String(Math.min(Math.floor(dur || 1), Math.floor(cur)));
     }
     if (audioUI.statusEl) {
-      if (audioBusy) audioUI.statusEl.textContent = audioStatusMsg || "正在解密加载音频…";
+      const mins = Math.max(1, Math.round(Number(ep.audio && ep.audio.duration ? ep.audio.duration : 0) / 60));
+      if (audioBusy) audioUI.statusEl.textContent = audioStatusMsg || "正在加载音频…";
       else if (playing) audioUI.statusEl.textContent = `正在播放 · ${store.rate}x`;
       else if (isLoaded) audioUI.statusEl.textContent = "已就绪，点击继续收听";
       else if (store.audioPos[ep.id] > 3) audioUI.statusEl.textContent = `上次听到 ${formatTime(store.audioPos[ep.id])}`;
-      else audioUI.statusEl.textContent = "有声日课";
+      else audioUI.statusEl.textContent = mins > 1 ? `有声日课 · 约 ${mins} 分钟` : "有声日课";
     }
     if (audioUI.errEl) {
       if (audioErrorMsg && !playing && !audioBusy) {
@@ -748,7 +698,7 @@
   }
 
   async function ensureAndPlayEpisodeAudio(ep, autoPlay) {
-    if (!ep || !ep.audio || !ep.audio.url || !store.audioKey) return;
+    if (!ep || !ep.audio || !ep.audio.url) return;
     if (audioBusy && currentAudioEp && currentAudioEp.id === ep.id) {
       // 加载中再点一次按钮可随时取消，不再死锁
       releaseAudio();
@@ -811,9 +761,9 @@
     }
 
     const ctrl = new AbortController();
-    decryptAbortCtrl = ctrl;
+    fetchAbortCtrl = ctrl;
     try {
-      const blob = await decryptAudioBlob(ep, store.audioKey, ctrl.signal, (msg, pct) => {
+      const blob = await loadAudioBlob(ep, ctrl.signal, (msg, pct) => {
         if (myGen !== audioLoadGen) return;
         audioStatusMsg = msg;
         audioLoadPct = pct;
@@ -837,7 +787,7 @@
         } catch (err) {
           if (myGen !== audioLoadGen || (err && err.name === "AbortError")) return;
           if (err && err.name === "NotAllowedError") {
-            audioErrorMsg = "解密好了，再点一下播放键开始听";
+            audioErrorMsg = "加载好了，再点一下播放键开始听";
           } else {
             audioErrorMsg = "当前浏览器未能自动起播，请再点一下";
           }
@@ -853,24 +803,14 @@
       audioStatusMsg = "";
       currentAudioEp = null;
       audioPendingSeekEpId = null;
-      if (err && err.message === "NO_WEB_CRYPTO") {
-        audioErrorMsg = "请用 HTTPS 或现代浏览器打开以解密音频";
-      } else if (err && err.message === "DECRYPT_FAILED") {
-        // 仅在真正 AES-GCM 解密失败时才清除口令并弹回解锁框
-        store.audioKey = "";
-        saveStore(store);
-        audioUnlockOpen = true;
-        audioErrorMsg = "口令不对，请核对后再试";
-        renderAudioBox(ep, audioUI && audioUI.mount);
-        return;
-      } else if (err && (err.message === "BAD_PAYLOAD" || err.message === "BAD_MAGIC")) {
+      if (err && err.message === "BAD_PAYLOAD") {
         audioErrorMsg = "音频文件校验异常，请刷新重试";
       } else {
         audioErrorMsg = "网络波动导致加载失败，请再点一次重试";
       }
       syncAudioUI(ep);
     } finally {
-      if (decryptAbortCtrl === ctrl) decryptAbortCtrl = null;
+      if (fetchAbortCtrl === ctrl) fetchAbortCtrl = null;
     }
   }
 
@@ -952,68 +892,6 @@
       return;
     }
     mountEl.hidden = false;
-
-    const mins = Math.max(1, Math.round(Number(ep.audio.duration || 0) / 60));
-
-    if (!store.audioKey) {
-      audioUI = { epId: ep.id, mount: mountEl };
-      const row = document.createElement("div");
-      row.className = "audio-lock-row";
-      const label = document.createElement("span");
-      label.className = "audio-label";
-      label.textContent = mins > 1 ? `有声日课 · 约 ${mins} 分钟` : "有声日课";
-      const toggleBtn = document.createElement("button");
-      toggleBtn.type = "button";
-      toggleBtn.className = "pill-btn";
-      toggleBtn.textContent = audioUnlockOpen ? "收起" : "输入口令听课";
-      toggleBtn.addEventListener("click", () => {
-        audioUnlockOpen = !audioUnlockOpen;
-        if (!audioUnlockOpen) audioErrorMsg = "";
-        renderAudioBox(ep, mountEl);
-      });
-      row.append(label, toggleBtn);
-      mountEl.appendChild(row);
-
-      if (audioUnlockOpen) {
-        const form = document.createElement("form");
-        form.className = "audio-unlock-form";
-        const input = document.createElement("input");
-        input.type = "password";
-        input.className = "audio-input";
-        input.placeholder = "请输入听课口令";
-        input.autocomplete = "current-password";
-        const submit = document.createElement("button");
-        submit.type = "submit";
-        submit.className = "pill-btn is-active";
-        submit.textContent = "解锁";
-        form.append(input, submit);
-        form.addEventListener("submit", e => {
-          e.preventDefault();
-          const val = (input.value || "").trim();
-          if (!val) {
-            audioErrorMsg = "请先输入口令";
-            renderAudioBox(ep, mountEl);
-            return;
-          }
-          store.audioKey = val;
-          saveStore(store);
-          audioUnlockOpen = false;
-          audioErrorMsg = "";
-          renderAudioBox(ep, mountEl);
-          ensureAndPlayEpisodeAudio(ep, true);
-        });
-        mountEl.appendChild(form);
-      }
-
-      if (audioErrorMsg) {
-        const errEl = document.createElement("div");
-        errEl.className = "audio-err";
-        errEl.setAttribute("aria-live", "polite");
-        errEl.textContent = audioErrorMsg;
-        mountEl.appendChild(errEl);
-      }
-      return;
-    }
 
     const mainRow = document.createElement("div");
     mainRow.className = "audio-main-row";
@@ -1400,7 +1278,7 @@
     applyPrefs();
   });
   window.addEventListener("hashchange", () => {
-    consumeUnlockHash();
+    stripLegacyUnlockHash();
     closeDrawer();
     render();
     window.scrollTo({ top: 0, behavior: "instant" });
@@ -1410,7 +1288,8 @@
     if (e.key === "Escape") closeDrawer();
   });
 
-  consumeUnlockHash();
+  stripLegacyUnlockHash();
+  pruneOldAudioCacheBuckets();
   applyPrefs();
   render();
 })();

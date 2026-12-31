@@ -401,45 +401,6 @@ body {
   gap: 10px;
 }
 
-.audio-lock-row {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px 12px;
-}
-
-.audio-label {
-  font-size: 0.86rem;
-  font-weight: 600;
-  color: var(--ink);
-  min-width: 0;
-}
-
-.audio-unlock-form {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-
-.audio-input {
-  flex: 1 1 auto;
-  min-width: 0;
-  min-height: 44px;
-  padding: 0 12px;
-  border-radius: 10px;
-  border: 1px solid var(--line);
-  background: var(--card);
-  color: var(--ink);
-  font-family: inherit;
-  font-size: 16px; /* 防 iOS Safari 自动放大页面 */
-}
-
-.audio-input:focus {
-  outline: 2px solid var(--accent);
-  outline-offset: 0;
-}
-
 .audio-err {
   font-size: 0.78rem;
   color: var(--err);

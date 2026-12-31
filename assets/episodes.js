@@ -144,9 +144,9 @@ window.ZPD_EPISODES = [
       }
     ],
     "audio": {
-      "url": "./media/010.4f6dec77.bin?v=4f6dec77",
-      "file": "010.4f6dec77.bin",
-      "bytes": 2551052,
+      "url": "./media/010.5585d5b7.mp3?v=5585d5b7",
+      "file": "010.5585d5b7.mp3",
+      "bytes": 2551004,
       "duration": 425
     }
   },
@@ -294,9 +294,9 @@ window.ZPD_EPISODES = [
       }
     ],
     "audio": {
-      "url": "./media/009.bdeaf369.bin?v=bdeaf369",
-      "file": "009.bdeaf369.bin",
-      "bytes": 2473508,
+      "url": "./media/009.2573c4c0.mp3?v=2573c4c0",
+      "file": "009.2573c4c0.mp3",
+      "bytes": 2473460,
       "duration": 412
     }
   },
@@ -460,9 +460,9 @@ window.ZPD_EPISODES = [
       }
     ],
     "audio": {
-      "url": "./media/008.b70fbd93.bin?v=b70fbd93",
-      "file": "008.b70fbd93.bin",
-      "bytes": 2577404,
+      "url": "./media/008.a8a0821b.mp3?v=a8a0821b",
+      "file": "008.a8a0821b.mp3",
+      "bytes": 2577356,
       "duration": 429
     }
   },
@@ -626,9 +626,9 @@ window.ZPD_EPISODES = [
       }
     ],
     "audio": {
-      "url": "./media/007.e1d67971.bin?v=e1d67971",
-      "file": "007.e1d67971.bin",
-      "bytes": 2482364,
+      "url": "./media/007.1de8b886.mp3?v=1de8b886",
+      "file": "007.1de8b886.mp3",
+      "bytes": 2482316,
       "duration": 414
     }
   },
@@ -784,9 +784,9 @@ window.ZPD_EPISODES = [
       }
     ],
     "audio": {
-      "url": "./media/006.3dcc497a.bin?v=3dcc497a",
-      "file": "006.3dcc497a.bin",
-      "bytes": 2456012,
+      "url": "./media/006.3fef5174.mp3?v=3fef5174",
+      "file": "006.3fef5174.mp3",
+      "bytes": 2455964,
       "duration": 409
     }
   },
@@ -946,9 +946,9 @@ window.ZPD_EPISODES = [
       }
     ],
     "audio": {
-      "url": "./media/005.089d1456.bin?v=089d1456",
-      "file": "005.089d1456.bin",
-      "bytes": 2771156,
+      "url": "./media/005.fce6c669.mp3?v=fce6c669",
+      "file": "005.fce6c669.mp3",
+      "bytes": 2771108,
       "duration": 462
     }
   },
@@ -1104,9 +1104,9 @@ window.ZPD_EPISODES = [
       }
     ],
     "audio": {
-      "url": "./media/004.a23f58a1.bin?v=a23f58a1",
-      "file": "004.a23f58a1.bin",
-      "bytes": 2753876,
+      "url": "./media/004.94a8abe6.mp3?v=94a8abe6",
+      "file": "004.94a8abe6.mp3",
+      "bytes": 2753828,
       "duration": 459
     }
   },
@@ -1255,9 +1255,9 @@ window.ZPD_EPISODES = [
       }
     ],
     "audio": {
-      "url": "./media/003.af8acca7.bin?v=af8acca7",
-      "file": "003.af8acca7.bin",
-      "bytes": 2586260,
+      "url": "./media/003.0a6c4ee0.mp3?v=0a6c4ee0",
+      "file": "003.0a6c4ee0.mp3",
+      "bytes": 2586212,
       "duration": 431
     }
   },
@@ -1445,9 +1445,9 @@ window.ZPD_EPISODES = [
       }
     ],
     "audio": {
-      "url": "./media/002.ea3c7b46.bin?v=ea3c7b46",
-      "file": "002.ea3c7b46.bin",
-      "bytes": 2719316,
+      "url": "./media/002.9f46a295.mp3?v=9f46a295",
+      "file": "002.9f46a295.mp3",
+      "bytes": 2719268,
       "duration": 453
     }
   },
@@ -1627,9 +1627,9 @@ window.ZPD_EPISODES = [
       }
     ],
     "audio": {
-      "url": "./media/001.11c9b9f2.bin?v=11c9b9f2",
-      "file": "001.11c9b9f2.bin",
-      "bytes": 3286748,
+      "url": "./media/001.8167a90b.mp3?v=8167a90b",
+      "file": "001.8167a90b.mp3",
+      "bytes": 3286700,
       "duration": 548
     }
   }

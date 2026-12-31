@@ -1,4 +1,5 @@
 *.mp3
+!media/*.mp3
 *.flac
 *.wav
 *.m4a
